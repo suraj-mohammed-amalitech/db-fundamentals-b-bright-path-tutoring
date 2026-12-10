@@ -2,7 +2,8 @@
 
 Why the Bright Path database is shaped the way it is. The decisions themselves are logged in
 [MODEL.md](MODEL.md) (section 4); this document explains the reasoning behind the three
-questions the brief asks about, then the choices that make the rules hold.
+questions the brief asks about, the choices that make the rules hold, and one improvement
+beyond the brief.
 
 ---
 
@@ -165,7 +166,37 @@ group attendance; Tutor because "retire, don't delete" is a real business rule w
 
 ---
 
-## 6. Known limits
+## 6. Improvement beyond the brief: monthly family invoices
+
+The brief asks how much each subject earns (Q2), but money comes in from families. Before, the
+centre had no way to say what each guardian owes, so every invoice would be added up by hand
+from the export.
+
+[schema/05_invoice_views.sql](schema/05_invoice_views.sql) adds two views:
+
+- **`billable_attendance`**: one invoice line per student per session they attended, with the
+  tutor, subject, length and the rate that applied **on that day** (`rate_on()`).
+- **`family_invoice`**: one row per guardian per month, with the students, the number of
+  sessions and the total owed. Siblings share a guardian, so they share one invoice.
+
+[queries/invoices.sql](queries/invoices.sql) prints the invoices and their lines for any month
+(`-v month=2025-03-01`).
+
+Why it fits this design:
+
+- **It reuses the rules, it does not copy them.** The pricing is the same as Q2 (completed
+  session, attended, `rate_on()` for the date, times the hours). For February the seven invoices
+  total GHS 2,100.00, the same as the Q2 revenue total, so the two reports agree.
+- **It depends on the normalization.** An invoice needs one record per family; the raw export
+  had the guardian copied on 41 rows with one email already drifting. The `guardian` table is
+  what makes "one invoice per family" a `GROUP BY`.
+- **It cannot go stale.** Views store no data, so a corrected attendance mark or a back-dated
+  rate fix shows on the next read. Mid-month rate changes are priced correctly: Kojo Mensah's
+  February invoice has two sessions at GHS 60 and three at GHS 70.
+
+---
+
+## 7. Known limits
 
 Stated plainly, so they are decisions rather than surprises:
 
