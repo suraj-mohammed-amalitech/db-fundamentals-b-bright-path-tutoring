@@ -48,6 +48,7 @@ See the lab brief for the full list. In short:
 | Data model, ERDs, ambiguity log | [MODEL.md](MODEL.md), [docs/erd/](docs/erd/) |
 | Schema, rules, seed data | [schema/01_schema.sql](schema/01_schema.sql), [02_rules.sql](schema/02_rules.sql), [03_seed.sql](schema/03_seed.sql) |
 | Proof that double-booking is refused | [schema/04_probe_double_booking.sql](schema/04_probe_double_booking.sql) |
+| Proof that rates, finished sessions and the audit log cannot be rewritten | [schema/06_probe_history_rules.sql](schema/06_probe_history_rules.sql) |
 | Answers to the business questions | [queries/answers.sql](queries/answers.sql) |
 | Java data-access layer (Tutor, Session) | [dal/](dal/) |
 | Design rationale | [RATIONALE.md](RATIONALE.md) |
@@ -92,18 +93,24 @@ The seed prints one row it held back: session 40, which double-books Mr Adjei wi
 # Prove the double-booking rule (runs in a transaction and rolls back)
 docker exec -w /work labdb psql -U postgres -d bright_path -f schema/04_probe_double_booking.sql
 
+# Prove history cannot be rewritten (also rolls back)
+docker exec -w /work labdb psql -U postgres -d bright_path -f schema/06_probe_history_rules.sql
+
 # Answers to Q1-Q5 (February 2025 by default)
 docker exec -w /work labdb psql -U postgres -d bright_path -f queries/answers.sql
 
 # The same questions for another month, student or date
 docker exec -w /work labdb psql -U postgres -d bright_path -v month=2025-03-01 -v student="Abena Osei" -v on_date=2025-02-20 -f queries/answers.sql
 
+# Q4 for another disputed session
+docker exec -w /work labdb psql -U postgres -d bright_path -v bill_student="Kojo Mensah" -v bill_subject=Maths -v bill_date=2025-02-20 -f queries/answers.sql
+
 # Improvement: family invoices for a month
 docker exec -w /work labdb psql -U postgres -d bright_path -v month=2025-02-01 -f queries/invoices.sql
 ```
 
-In the probe, the two `ERROR: conflicting key value violates exclusion constraint` lines are
-the expected result: the database refusing the double-bookings.
+In both probes the `ERROR:` lines are the expected result: each one is the database refusing
+an attempt the script labels `Expect: REFUSED`.
 
 ### 4. Run the Java data-access layer
 
@@ -112,7 +119,7 @@ cd dal
 mvn clean verify
 ```
 
-This runs 108 tests against a throwaway PostgreSQL 17 container (Testcontainers, so Docker
+This runs 111 tests against a throwaway PostgreSQL 17 container (Testcontainers, so Docker
 must be running) loaded with this repository's own scripts, and fails the build below 100%
 line and branch coverage. It does not touch `labdb`.
 

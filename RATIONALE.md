@@ -81,7 +81,8 @@ check; nothing that exists changes.
 
 ### What the data shows
 
-- 21 of the 41 rows have a note; 20 are blank.
+- 21 of the 41 rows have a note; 20 are blank. (20 notes are loaded: session 40's note waits
+  with its session, which is held back.)
 - There are only **4 distinct texts** across those 21 notes, pasted between students and
   subjects. "Fractions now solid; start decimals next week." appears on English and Science
   sessions; "Struggled with essay structure." on Science, French and Maths sessions.
@@ -123,25 +124,35 @@ table, moving them then would touch nothing else in the schema.
 ## 4. Making the rules impossible to break
 
 The brief asks for rules the database enforces itself, so no application can forget them.
-Each rule below is enforced in [schema/02_rules.sql](schema/02_rules.sql) and proved in
-[schema/04_probe_double_booking.sql](schema/04_probe_double_booking.sql) or the Java tests.
+Each rule below is enforced in [schema/02_rules.sql](schema/02_rules.sql) and proved by a
+script that tries to break it: [schema/04_probe_double_booking.sql](schema/04_probe_double_booking.sql)
+for double-booking, [schema/06_probe_history_rules.sql](schema/06_probe_history_rules.sql) for
+rates, sessions and the audit log. The Java tests cover the same rules through the DAL.
+
+Rules 9 to 12 in MODEL.md, and the stronger rate and audit protection, were added after a review
+tried to break the first version: it could delete a past rate, cancel a session that had already
+been billed, book a retired tutor, book a student with no rate, and save a session with no
+students. Each of those is now refused, and each refusal is an attempt in the probe script.
 
 | Rule | How | Why this way |
 |---|---|---|
 | A tutor is never double-booked | `EXCLUDE USING gist (tutor_id WITH =, tsrange(start, start + duration) WITH &&)`, only for SCHEDULED, COMPLETED and NO_SHOW sessions | A UNIQUE on (tutor, start time) would miss a 90-minute session overlapping a 60-minute one. Cancelled and rescheduled sessions free the slot; a no-show still took the tutor's hour. |
 | The export's double-booking (sessions 39 and 40) | The seed detects the clash in SQL, loads session 39 and holds 40 back | Inventing a different time for 40 would falsify history. The cost is stated in MODEL.md: Kojo's 70 GHS for that hour stays out of February until the manager confirms. |
-| A past bill can always be explained | Rates are a timeline; UPDATE on `student_rate` is refused | Editing a past rate would silently change bills already sent. A change is a new row. |
+| A past bill can always be explained | Rates are a timeline. UPDATE, DELETE and TRUNCATE on `student_rate` are refused, and a new rate cannot start on or before the student's last billed session | Editing or deleting a rate would silently change bills already sent: deleting Kojo's 15 Feb change would make 60 apply again on 20 Feb. A change is a new row that only affects the future. |
+| A finished session stays finished | Only a SCHEDULED session can change status | A COMPLETED session has been billed; turning it CANCELLED afterwards would quietly remove the charge. |
+| Every attended session can be billed | A student cannot join a session on a date their rate does not cover; every session needs at least one student (checked at commit) | Without a rate the charge would be blank and drop out of revenue and invoices without any error. |
+| A retired tutor takes no new bookings | Only an active tutor can be booked | "Retire, don't delete" keeps the history; it must also stop the future. |
 | A disputed session's history is complete | A session's time, tutor and subject cannot be edited in place; a move is a new row that `supersedes` the old one | The old booking stays, marked RESCHEDULED, so Q4 can walk the chain (12 Feb → 13 Feb → 19 Feb). |
-| Every change says who made it | Audit triggers on `session`, `session_participant` and `student_rate`; a change is **refused** unless `app.current_staff` names an active staff member; the audit log itself cannot be edited or deleted | An audit that can be skipped, or blames "nobody", or can be rewritten, proves nothing. The Java `TransactionManager` sets the staff member for each transaction, so the application cannot forget either. |
+| Every change says who made it | Audit triggers on `session`, `session_participant` and `student_rate`; a change is **refused** unless `app.current_staff` names an active staff member; the audit log itself cannot be edited, deleted or truncated | An audit that can be skipped, or blames "nobody", or can be rewritten, proves nothing. The Java `TransactionManager` sets the staff member for each transaction, so the application cannot forget either. |
 
 ### Delete rules
 
 Deletes follow one principle: **history outlives the people in it**.
 
-- Tutors, students with sessions, guardians with students, and staff are protected by
-  `RESTRICT`. Tutors and staff who leave are made inactive instead.
+- Tutors, students (their sessions and rates are billing history), guardians with students,
+  and staff are protected by `RESTRICT`. Tutors and staff who leave are made inactive instead.
 - Rows that only mean something inside their parent use `CASCADE`: a session's participants
-  and notes, a student's rate timeline.
+  and notes.
 - The full table is in MODEL.md, section 3.
 
 ---
@@ -161,7 +172,7 @@ group attendance; Tutor because "retire, don't delete" is a real business rule w
   `42501`, ...) becomes `DOUBLE_BOOKING`, `REFERENCE_VIOLATION`, `NO_ACTING_STAFF`, so the
   caller can react to the rule, not to an error string.
 - **Tests run against a real PostgreSQL 17** (Testcontainers) loaded with this repository's own
-  SQL scripts; each test is rolled back. 108 tests, 100% line and branch coverage, enforced by
+  SQL scripts; each test is rolled back. 111 tests, 100% line and branch coverage, enforced by
   the build.
 
 ---
@@ -190,8 +201,8 @@ Why it fits this design:
 - **It depends on the normalization.** An invoice needs one record per family; the raw export
   had the guardian copied on 41 rows with one email already drifting. The `guardian` table is
   what makes "one invoice per family" a `GROUP BY`.
-- **It cannot go stale.** Views store no data, so a corrected attendance mark or a back-dated
-  rate fix shows on the next read. Mid-month rate changes are priced correctly: Kojo Mensah's
+- **It cannot go stale.** Views store no data, so a corrected attendance mark shows on the
+  next read. Mid-month rate changes are priced correctly: Kojo Mensah's
   February invoice has two sessions at GHS 60 and three at GHS 70.
 
 ---
@@ -211,3 +222,12 @@ Stated plainly, so they are decisions rather than surprises:
   double-booking a tutor. An exclusion constraint cannot span two tables, so adding it would
   need a trigger on `session_participant` that checks the student's other active sessions for
   an overlapping time, in the same style as the reschedule rules.
+- **The acting staff member is declared, not proved.** Any connection can set
+  `app.current_staff` to any active staff id, so the audit records who the application *says*
+  made a change. In production each staff member would log in as their own database role and
+  the trigger would read `session_user`, or the application would set the value only after its
+  own login check. The database login itself would also be a restricted role with no
+  `TRUNCATE` or `DROP`, rather than `postgres`.
+- **Attendance on a finished session can still be corrected**, because a wrong mark needs a
+  fix; every correction is audited with who and when. A finished session can also be deleted
+  (the Java demo uses this to clean up after itself); the delete is audited too.
