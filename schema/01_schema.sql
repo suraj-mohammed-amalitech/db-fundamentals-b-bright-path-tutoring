@@ -60,8 +60,10 @@ CREATE TABLE student (
 -- A timeline per student: each rate runs until the next effective_from, so
 -- the primary key alone gives exactly one rate on any date (MODEL.md rule 2).
 -- The primary key index also serves the "rate on a date" lookup.
+-- RESTRICT from student: rates are never deleted (rule 3), so neither is a
+-- student who has a rate timeline.
 CREATE TABLE student_rate (
-    student_id      integer      NOT NULL REFERENCES student (student_id) ON DELETE CASCADE,
+    student_id      integer      NOT NULL REFERENCES student (student_id) ON DELETE RESTRICT,
     effective_from  date         NOT NULL,
     rate_ghs        numeric(7,2) NOT NULL,
     changed_by      integer      NOT NULL REFERENCES staff (staff_id) ON DELETE RESTRICT,

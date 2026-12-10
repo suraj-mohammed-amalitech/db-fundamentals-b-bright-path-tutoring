@@ -209,12 +209,18 @@ forget it.
 |---|------|---------------------|
 | 1 | **A tutor can never be in two active sessions at overlapping times.** Cancelled and rescheduled sessions free the slot; scheduled, completed and no-show sessions hold it. | Exclusion constraint on SESSION over (tutor, time range), limited to active statuses. Overlap, not just equal start times, so a 90-minute session cannot clash with a 60-minute one. |
 | 2 | A student has exactly one rate on any date. | Primary key (student, effective_from): each rate runs until the next one, so there can be no gaps and no overlaps. |
-| 3 | Rates are never edited; a change is a new entry. | Trigger that refuses UPDATE on STUDENT_RATE. |
+| 3 | Rates are never edited or removed; a change is a new entry, and it cannot reach back over a session already billed. | Triggers that refuse UPDATE, DELETE and TRUNCATE on STUDENT_RATE, and a new rate starting on or before the student's last billed session. |
 | 4 | A session's time, tutor and subject are never edited in place; moving it is a reschedule. | Trigger that refuses changes to those columns. |
 | 5 | Only a SCHEDULED session can be rescheduled, with the same tutor and subject, to a different time; a booking is replaced at most once. | Trigger on insert of a reschedule; UNIQUE on `supersedes_session_id`. |
 | 6 | Every change to sessions, participants and rates records who made it and when; a change with no named staff member is refused. | Audit triggers reading the acting staff member from the connection. |
 | 7 | One family, one guardian record. | Email stored lowercase (CHECK) and UNIQUE. |
 | 8 | Statuses and attendance values come from a fixed list. | CHECK constraints. |
+| 9 | A session's outcome is final: only a SCHEDULED session can change status. | Trigger on status changes. |
+| 10 | Only an active tutor can be booked. | Trigger on insert into SESSION. |
+| 11 | A student is only booked on a date their rate covers, so every attended session can be billed. | Trigger on insert into SESSION_PARTICIPANT. |
+| 12 | Every session has at least one student. | Constraint trigger checked at commit. |
+
+Rules 9 to 12 were added after the schema was built, when a review tried to break the first eight. The audit log is also protected from TRUNCATE, which skips row triggers.
 
 ### Referential actions (what happens on delete)
 
@@ -226,7 +232,7 @@ forget it.
 | Session → Tutor / Subject | RESTRICT | History must outlive people and subjects; tutors are made inactive, not deleted. |
 | Session → Session (reschedule) | RESTRICT | A booking that another booking replaced cannot vanish from the chain. |
 | Note → Session | CASCADE | A note only describes its session. |
-| Rate → Student | CASCADE | A rate timeline has no meaning without its student (who cannot be deleted while they have sessions anyway). |
+| Rate → Student | RESTRICT | Rates are never deleted (rule 3), so a student with a rate timeline is kept. Students who leave simply stop being booked. |
 | *anything* → Staff (who changed it) | RESTRICT | Staff who leave are made inactive, not deleted, so every change keeps a named author (rule 6), and rate rows are never updated (rule 3). |
 
 ---

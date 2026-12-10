@@ -9,8 +9,9 @@ import static org.mockito.Mockito.when;
 
 import com.amalitech.brightpath.dao.JdbcSessionDao;
 import com.amalitech.brightpath.dao.JdbcTutorDao;
+import com.amalitech.brightpath.model.Attendance;
+import com.amalitech.brightpath.model.AttendanceChange;
 import com.amalitech.brightpath.model.NewTutor;
-import com.amalitech.brightpath.model.SessionStatus;
 import com.amalitech.brightpath.support.TestDatabase;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -24,6 +25,8 @@ class TransactionManagerTest {
   private static final String STAFF_ID_SQL = "SELECT staff_id FROM staff WHERE full_name = ?";
   private static final String COUNT_TUTORS_NAMED_SQL =
       "SELECT count(*) FROM tutor WHERE full_name = ?";
+  private static final String FIRST_STUDENT_SQL =
+      "SELECT min(student_id) FROM session_participant WHERE session_id = ?";
   private static final int SEEDED_SESSION_ID = 1;
 
   private final TransactionManager transactions =
@@ -97,7 +100,7 @@ class TransactionManagerTest {
             DataAccessException.class,
             () ->
                 transactions.read(
-                    c -> sessions.updateStatus(c, SEEDED_SESSION_ID, SessionStatus.CANCELLED)));
+                    c -> sessions.updateAttendance(c, markFirstStudentNoShow(c))));
 
     assertEquals(FailureReason.NO_ACTING_STAFF, thrown.reason());
   }
@@ -134,6 +137,13 @@ class TransactionManagerTest {
             DataAccessException.class, () -> new TransactionManager(dataSource).read(c -> null));
 
     assertSame(refused, thrown.getCause());
+  }
+
+  /** An attendance change, which the audit must attribute to a staff member. */
+  private static AttendanceChange markFirstStudentNoShow(Connection connection)
+      throws SQLException {
+    int studentId = TestDatabase.queryInt(connection, FIRST_STUDENT_SQL, SEEDED_SESSION_ID);
+    return new AttendanceChange(SEEDED_SESSION_ID, studentId, Attendance.NO_SHOW);
   }
 
   private int frontDeskId() {

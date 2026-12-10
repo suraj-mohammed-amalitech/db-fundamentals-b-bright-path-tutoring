@@ -9,7 +9,7 @@ Project bright_path_tutoring {
   1. A tutor can never have two active sessions that overlap in time
      (CANCELLED / RESCHEDULED sessions free the slot).
   2. Only a SCHEDULED session can be rescheduled (same tutor and subject).
-  3. A session's time/tutor/subject is never edited in place; rate rows are never updated.
+  3. A session's time/tutor/subject is never edited in place; rate rows are never updated or deleted.
   4. Every change to session, session_participant and student_rate is audited,
      and a change with no named staff member is refused.
   '''
@@ -115,7 +115,7 @@ Table audit_log {
 
 // Relationships ( > many-to-one, - one-to-one ) with planned delete rules
 Ref: student.guardian_id             > guardian.guardian_id   [delete: restrict]
-Ref: student_rate.student_id         > student.student_id     [delete: cascade]
+Ref: student_rate.student_id         > student.student_id     [delete: restrict]
 Ref: student_rate.changed_by         > staff.staff_id         [delete: restrict]
 Ref: tutor_subject.tutor_id          > tutor.tutor_id         [delete: cascade]
 Ref: tutor_subject.subject_id        > subject.subject_id     [delete: cascade]

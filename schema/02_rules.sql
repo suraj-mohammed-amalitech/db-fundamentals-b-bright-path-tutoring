@@ -11,6 +11,8 @@ BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 
+-- Rules 9 to 12 were added after a review tried to break the first eight.
+
 -- Rule 1: a tutor can never be in two active sessions at overlapping times ---
 
 -- Overlap, not equal start times, so a 90-minute session cannot hide a clash
@@ -114,12 +116,49 @@ CREATE TRIGGER audit_log_append_only
 BEFORE UPDATE OR DELETE ON audit_log
 FOR EACH ROW EXECUTE FUNCTION refuse_change('the audit trail can only grow');
 
--- Rules 2 and 3: a rate is never edited; a change is a new entry -------------
+-- TRUNCATE skips row triggers, so it is refused separately.
+CREATE TRIGGER audit_log_no_truncate
+BEFORE TRUNCATE ON audit_log
+FOR EACH STATEMENT EXECUTE FUNCTION refuse_change('the audit trail can only grow');
 
--- Editing a past rate would silently change bills already sent.
+-- Rules 2 and 3: a rate is never edited or removed; a change is a new entry ---
+
+-- Editing or deleting a past rate would silently change bills already sent:
+-- deleting a rate change makes the one before it apply again.
 CREATE TRIGGER student_rate_append_only
-BEFORE UPDATE ON student_rate
+BEFORE UPDATE OR DELETE ON student_rate
 FOR EACH ROW EXECUTE FUNCTION refuse_change('add a new rate with a later effective_from');
+
+CREATE TRIGGER student_rate_no_truncate
+BEFORE TRUNCATE ON student_rate
+FOR EACH STATEMENT EXECUTE FUNCTION refuse_change('add a new rate with a later effective_from');
+
+-- A new rate cannot reach back over a session the student has already been
+-- billed for: that would change the bill too.
+CREATE FUNCTION check_rate_start() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_last_billed date;
+BEGIN
+    SELECT max(s.scheduled_for)::date INTO v_last_billed
+    FROM session s
+    JOIN session_participant p ON p.session_id = s.session_id
+    WHERE p.student_id = NEW.student_id
+      AND s.status = 'COMPLETED'
+      AND p.attendance = 'ATTENDED';
+
+    IF NEW.effective_from <= v_last_billed THEN
+        RAISE EXCEPTION 'a rate from % would change the bill for a session on %; start it after that',
+            NEW.effective_from, v_last_billed
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER student_rate_no_back_dating
+BEFORE INSERT ON student_rate
+FOR EACH ROW EXECUTE FUNCTION check_rate_start();
 
 -- The rate that applied on a day: the latest entry on or before it.
 CREATE FUNCTION rate_on(p_student_id integer, p_on date) RETURNS numeric
@@ -155,6 +194,107 @@ $$;
 CREATE TRIGGER session_no_in_place_move
 BEFORE UPDATE ON session
 FOR EACH ROW EXECUTE FUNCTION refuse_session_move();
+
+-- Rule 9: a session's outcome is final ----------------------------------------
+
+-- Only a SCHEDULED session can change status. A COMPLETED session has been
+-- billed; turning it CANCELLED afterwards would quietly remove the charge.
+CREATE FUNCTION check_status_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status <> 'SCHEDULED' THEN
+        RAISE EXCEPTION 'session % is % and its outcome is final; it cannot become %',
+            OLD.session_id, OLD.status, NEW.status
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER session_outcome_is_final
+BEFORE UPDATE OF status ON session
+FOR EACH ROW
+WHEN (NEW.status IS DISTINCT FROM OLD.status)
+EXECUTE FUNCTION check_status_change();
+
+-- Rule 10: only an active tutor can be booked ---------------------------------
+
+-- Retiring a tutor keeps their history; it must also stop new bookings.
+CREATE FUNCTION check_tutor_active() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM tutor WHERE tutor_id = NEW.tutor_id AND active) THEN
+        -- A missing tutor is left for the foreign key to report.
+        IF EXISTS (SELECT 1 FROM tutor WHERE tutor_id = NEW.tutor_id) THEN
+            RAISE EXCEPTION 'tutor % is retired and cannot be booked', NEW.tutor_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER session_tutor_must_be_active
+BEFORE INSERT ON session
+FOR EACH ROW EXECUTE FUNCTION check_tutor_active();
+
+-- Rule 11: a student is only booked on a date their rate covers --------------
+
+-- Without a rate, an attended session would bill nothing and silently drop
+-- out of revenue and invoices.
+CREATE FUNCTION check_rate_exists() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_on date;
+BEGIN
+    SELECT scheduled_for::date INTO v_on FROM session WHERE session_id = NEW.session_id;
+    -- A missing session is left for the foreign key to report.
+    IF FOUND AND rate_on(NEW.student_id, v_on) IS NULL THEN
+        RAISE EXCEPTION 'student % has no rate on %; add one before booking',
+            NEW.student_id, v_on
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER session_participant_needs_rate
+BEFORE INSERT ON session_participant
+FOR EACH ROW EXECUTE FUNCTION check_rate_exists();
+
+-- Rule 12: every session has at least one student ----------------------------
+
+-- Checked when the transaction commits, so a session and its students can be
+-- inserted in either order. Deleting a session removes its students with it.
+CREATE FUNCTION check_session_has_students() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_session_id integer;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        v_session_id := NEW.session_id;
+    ELSE
+        v_session_id := OLD.session_id;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM session WHERE session_id = v_session_id)
+       AND NOT EXISTS (SELECT 1 FROM session_participant WHERE session_id = v_session_id) THEN
+        RAISE EXCEPTION 'session % has no students', v_session_id
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER session_has_students
+AFTER INSERT ON session
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION check_session_has_students();
+
+CREATE CONSTRAINT TRIGGER session_keeps_a_student
+AFTER DELETE ON session_participant
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION check_session_has_students();
 
 -- Rule 5: reschedules --------------------------------------------------------
 

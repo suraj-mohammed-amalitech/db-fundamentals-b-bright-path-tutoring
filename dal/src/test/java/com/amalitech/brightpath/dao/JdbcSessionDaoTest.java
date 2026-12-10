@@ -27,6 +27,8 @@ class JdbcSessionDaoTest extends DatabaseTest {
   private static final int UNKNOWN_ID = 999_999;
   private static final LocalDateTime FREE_SLOT = LocalDateTime.of(2025, 3, 3, 15, 0);
   private static final LocalDateTime LATER_SLOT = FREE_SLOT.plusDays(1);
+  /** Every seeded rate starts on 2025-01-01. */
+  private static final LocalDateTime BEFORE_ANY_RATE = LocalDateTime.of(2024, 12, 16, 15, 0);
 
   /** Seeded ids, kept from sessions.csv: Abena's Science session was booked three times. */
   private static final int ABENA_FIRST_BOOKING = 36;
@@ -82,6 +84,28 @@ class JdbcSessionDaoTest extends DatabaseTest {
   }
 
   @Test
+  void createIsRefusedForARetiredTutor() {
+    JdbcTutorDao tutors = new JdbcTutorDao();
+    tutors.update(connection, tutors.findById(connection, owusu).get().retired());
+
+    DataAccessException thrown =
+        assertThrows(DataAccessException.class, () -> book(List.of(fiifi)));
+
+    assertEquals(FailureReason.RULE_VIOLATION, thrown.reason());
+  }
+
+  @Test
+  void createIsRefusedForAStudentWithNoRateOnThatDay() {
+    NewSession beforeFirstRate =
+        new NewSession(owusu, french, TimeSlot.standardHourAt(BEFORE_ANY_RATE), List.of(fiifi));
+
+    DataAccessException thrown =
+        assertThrows(DataAccessException.class, () -> sessions.create(connection, beforeFirstRate));
+
+    assertEquals(FailureReason.RULE_VIOLATION, thrown.reason());
+  }
+
+  @Test
   void findByIdReturnsAStoredRescheduledBooking() {
     Session tookPlace = sessions.findById(connection, ABENA_SESSION_THAT_TOOK_PLACE).get();
 
@@ -117,6 +141,16 @@ class JdbcSessionDaoTest extends DatabaseTest {
 
     assertTrue(sessions.findParticipants(connection, booked.id()).stream()
         .allMatch(participant -> participant.attendance() == Attendance.CANCELLED));
+  }
+
+  @Test
+  void updateStatusIsRefusedOnceTheSessionHasTakenPlace() {
+    DataAccessException thrown =
+        assertThrows(DataAccessException.class,
+            () -> sessions.updateStatus(
+                connection, ABENA_SESSION_THAT_TOOK_PLACE, SessionStatus.CANCELLED));
+
+    assertEquals(FailureReason.RULE_VIOLATION, thrown.reason());
   }
 
   @Test
