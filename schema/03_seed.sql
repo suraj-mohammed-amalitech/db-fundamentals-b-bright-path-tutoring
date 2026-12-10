@@ -1,194 +1,262 @@
--- Bright Path Tutoring Centre: February 2025 data from the three CSV exports.
--- Run after 01_schema.sql and 02_rules.sql.
+-- Bright Path Tutoring Centre: load the three CSV exports and normalize them.
+-- Run after 01_schema.sql and 02_rules.sql, with psql, from the repository
+-- root (\copy reads the CSV paths relative to where psql is started):
 --
--- Session ids match sessions.csv so every row can be traced to the export.
--- 40 of the 41 sessions are loaded. Session 40 double-books Mr Adjei with
--- session 39 and is held back for the manager to confirm (MODEL.md
--- decision 14); 04_probe_double_booking.sql shows the database refusing it.
+--   psql -h localhost -p 5432 -U postgres -d bright_path -v ON_ERROR_STOP=1 -f schema/03_seed.sql
 --
--- Run: psql -v ON_ERROR_STOP=1 -d bright_path -f schema/03_seed.sql
+-- Each CSV is copied unchanged into a staging table, then INSERT ... SELECT
+-- splits it into the normalized tables. Session ids are kept from
+-- sessions.csv so every row can be traced back to the export.
 
 BEGIN;
 
--- Staff ----------------------------------------------------------------------
+-- 1. Raw exports, exactly as given --------------------------------------------
+
+CREATE TEMP TABLE staging_tutors (
+    line_no   integer GENERATED ALWAYS AS IDENTITY,
+    tutor     text,
+    subjects  text
+) ON COMMIT DROP;
+
+CREATE TEMP TABLE staging_rate_changes (
+    student_name    text,
+    old_rate_ghs    numeric,
+    new_rate_ghs    numeric,
+    effective_from  date,
+    changed_by      text
+) ON COMMIT DROP;
+
+CREATE TEMP TABLE staging_sessions (
+    session_id        integer,
+    student_name      text,
+    guardian_name     text,
+    guardian_phone    text,
+    guardian_email    text,
+    tutor             text,
+    subject           text,
+    scheduled_for     timestamp,
+    duration_min      integer,
+    status            text,
+    rescheduled_from  timestamp,
+    hourly_rate_ghs   numeric,
+    progress_notes    text
+) ON COMMIT DROP;
+
+\copy staging_tutors (tutor, subjects) FROM 'data/tutors.csv' WITH (FORMAT csv, HEADER true)
+\copy staging_rate_changes FROM 'data/rate_changes.csv' WITH (FORMAT csv, HEADER true)
+\copy staging_sessions FROM 'data/sessions.csv' WITH (FORMAT csv, HEADER true)
+
+-- 2. Staff --------------------------------------------------------------------
 
 -- The exports do not say who booked each session, so imported history is
 -- recorded against a System Import account (MODEL.md decision 16). The rate
 -- log only says "Centre manager" (decision 15).
-INSERT INTO staff (staff_id, full_name, role) OVERRIDING SYSTEM VALUE VALUES
-    (1, 'System Import',  'SYSTEM'),
-    (2, 'Centre Manager', 'MANAGER'),
-    (3, 'Front Desk',     'FRONT_DESK');
+INSERT INTO staff (full_name, role) VALUES
+    ('System Import',  'SYSTEM'),
+    ('Centre Manager', 'MANAGER'),
+    ('Front Desk',     'FRONT_DESK');
 
--- Tutors, subjects and the planning list (tutors.csv) -------------------------
+SELECT set_config('app.current_staff', staff_id::text, true)
+FROM staff
+WHERE full_name = 'System Import' \gset
 
-INSERT INTO tutor (tutor_id, full_name) OVERRIDING SYSTEM VALUE VALUES
-    (1, 'Mr Adjei'),
-    (2, 'Ms Bonsu'),
-    (3, 'Mr Tetteh'),
-    (4, 'Ms Owusu');
+-- 3. Tutors, subjects and the planning list (tutors.csv) ----------------------
 
-INSERT INTO subject (subject_id, name) OVERRIDING SYSTEM VALUE VALUES
-    (1, 'Maths'),
-    (2, 'Science'),
-    (3, 'English'),
-    (4, 'French');
+INSERT INTO tutor (full_name)
+SELECT tutor FROM staging_tutors ORDER BY line_no;
+
+INSERT INTO subject (name)
+SELECT DISTINCT trim(name)
+FROM (
+    SELECT unnest(string_to_array(subjects, ';')) AS name FROM staging_tutors
+    UNION
+    SELECT subject FROM staging_sessions
+) AS all_subjects
+ORDER BY 1;
 
 -- Loaded exactly as given, even though 18 sessions fall outside it
 -- (MODEL.md decision 2).
-INSERT INTO tutor_subject (tutor_id, subject_id) VALUES
-    (1, 1), (1, 2),
-    (2, 3), (2, 4),
-    (3, 2), (3, 1),
-    (4, 4), (4, 3);
+INSERT INTO tutor_subject (tutor_id, subject_id)
+SELECT t.tutor_id, sub.subject_id
+FROM staging_tutors st
+CROSS JOIN LATERAL unnest(string_to_array(st.subjects, ';')) AS listed (name)
+JOIN tutor t ON t.full_name = st.tutor
+JOIN subject sub ON sub.name = trim(listed.name);
 
--- Guardians and students (sessions.csv) ---------------------------------------
+-- 4. Guardians and students (sessions.csv) ------------------------------------
 
--- One row per family. Fiifi's guardian also appears as TETTEH.G@example.com
--- in row 41; it is the same family, stored lowercase (decision 18).
-INSERT INTO guardian (guardian_id, full_name, phone, email) OVERRIDING SYSTEM VALUE VALUES
-    (1, 'Mr Agbeko',    '0277770006', 'agbeko.g@example.com'),
-    (2, 'Mrs Quaye',    '0244880007', 'quaye.g@example.com'),
-    (3, 'Mr Mensah',    '0201110002', 'mensah.g@example.com'),
-    (4, 'Mrs Osei',     '0209990003', 'osei.g@example.com'),
-    (5, 'Mrs Iddrisu',  '0246660005', 'iddrisu.g@example.com'),
-    (6, 'Mrs Frimpong', '0244555001', 'frimpong.g@example.com'),
-    (7, 'Mr Tetteh',    '0559990004', 'tetteh.g@example.com');
+-- One row per family, keyed by lowercase email: TETTEH.G@example.com in
+-- row 41 is the same family as tetteh.g@example.com (decision 18).
+INSERT INTO guardian (full_name, phone, email)
+SELECT DISTINCT ON (lower(guardian_email)) guardian_name, guardian_phone, lower(guardian_email)
+FROM staging_sessions
+ORDER BY lower(guardian_email), session_id;
 
-INSERT INTO student (student_id, full_name, guardian_id) OVERRIDING SYSTEM VALUE VALUES
-    (1, 'Selorm Agbeko',   1),
-    (2, 'Esi Quaye',       2),
-    (3, 'Kojo Mensah',     3),
-    (4, 'Abena Osei',      4),
-    (5, 'Maimuna Iddrisu', 5),
-    (6, 'Adwoa Frimpong',  6),
-    (7, 'Fiifi Tetteh',    7);
+INSERT INTO student (full_name, guardian_id)
+SELECT DISTINCT ON (ss.student_name) ss.student_name, g.guardian_id
+FROM staging_sessions ss
+JOIN guardian g ON g.email = lower(ss.guardian_email)
+ORDER BY ss.student_name, ss.session_id;
 
--- Rate timeline ---------------------------------------------------------------
+-- 5. Rate timeline ------------------------------------------------------------
+
+-- The rate column in sessions.csv always shows today's rate (finding 2), so
+-- it is only trusted for students whose rate never changed. Stop if one of
+-- them shows two different rates: the opening rate would be a guess.
+DO $$
+DECLARE
+    v_student text;
+BEGIN
+    SELECT student_name INTO v_student
+    FROM staging_sessions
+    WHERE student_name NOT IN (SELECT student_name FROM staging_rate_changes)
+    GROUP BY student_name
+    HAVING count(DISTINCT hourly_rate_ghs) > 1
+    LIMIT 1;
+
+    IF v_student IS NOT NULL THEN
+        RAISE EXCEPTION 'sessions.csv shows more than one rate for %, which has no rate change',
+            v_student;
+    END IF;
+END
+$$;
 
 -- Opening rates are taken as effective from 2025-01-01 (decision 7): the
--- old rate from rate_changes.csv for Kojo and Abena, the only rate shown in
--- sessions.csv for everyone else. changed_at records when each change was
+-- old rate from rate_changes.csv where there was a change, otherwise the
+-- only rate shown in sessions.csv. changed_at records when each change was
 -- made, not when this script ran.
-SET LOCAL app.current_staff = '1';
+INSERT INTO student_rate (student_id, effective_from, rate_ghs, changed_at)
+SELECT s.student_id,
+       DATE '2025-01-01',
+       COALESCE(rc.old_rate_ghs, shown.rate_ghs),
+       TIMESTAMPTZ '2025-01-01 00:00+00'
+FROM student s
+JOIN (
+    SELECT student_name, max(hourly_rate_ghs) AS rate_ghs
+    FROM staging_sessions
+    GROUP BY student_name
+) AS shown ON shown.student_name = s.full_name
+LEFT JOIN (
+    SELECT DISTINCT ON (student_name) student_name, old_rate_ghs
+    FROM staging_rate_changes
+    ORDER BY student_name, effective_from
+) AS rc ON rc.student_name = s.full_name;
 
-INSERT INTO student_rate (student_id, effective_from, rate_ghs, changed_at) VALUES
-    (1, '2025-01-01', 80.00, '2025-01-01 00:00+00'),
-    (2, '2025-01-01', 60.00, '2025-01-01 00:00+00'),
-    (3, '2025-01-01', 60.00, '2025-01-01 00:00+00'),
-    (4, '2025-01-01', 50.00, '2025-01-01 00:00+00'),
-    (5, '2025-01-01', 60.00, '2025-01-01 00:00+00'),
-    (6, '2025-01-01', 80.00, '2025-01-01 00:00+00'),
-    (7, '2025-01-01', 60.00, '2025-01-01 00:00+00');
+-- The changes in rate_changes.csv, made by the centre manager.
+SELECT set_config('app.current_staff', staff_id::text, true)
+FROM staff
+WHERE full_name = 'Centre Manager' \gset
 
--- The two changes in rate_changes.csv, made by the centre manager.
-SET LOCAL app.current_staff = '2';
+INSERT INTO student_rate (student_id, effective_from, rate_ghs, changed_at)
+SELECT s.student_id, rc.effective_from, rc.new_rate_ghs, rc.effective_from::timestamptz
+FROM staging_rate_changes rc
+JOIN student s ON s.full_name = rc.student_name;
 
-INSERT INTO student_rate (student_id, effective_from, rate_ghs, changed_at) VALUES
-    (3, '2025-02-15', 70.00, '2025-02-15 00:00+00'),
-    (4, '2025-02-15', 60.00, '2025-02-15 00:00+00');
+SELECT set_config('app.current_staff', staff_id::text, true)
+FROM staff
+WHERE full_name = 'System Import' \gset
 
--- Sessions --------------------------------------------------------------------
--- tutor:   1 Adjei, 2 Bonsu, 3 Tetteh
--- subject: 1 Maths, 2 Science, 3 English, 4 French
+-- 6. Sessions -----------------------------------------------------------------
 
-SET LOCAL app.current_staff = '1';
+-- Each staging row with the session it replaced, linked by student, tutor,
+-- subject and the old time in rescheduled_from (finding 3).
+CREATE TEMP VIEW staging_links AS
+SELECT ss.*, earlier.session_id AS supersedes_session_id
+FROM staging_sessions ss
+LEFT JOIN staging_sessions earlier
+       ON ss.rescheduled_from IS NOT NULL
+      AND earlier.student_name = ss.student_name
+      AND earlier.tutor = ss.tutor
+      AND earlier.subject = ss.subject
+      AND earlier.scheduled_for = ss.rescheduled_from;
 
--- Session 36 goes in as first booked (SCHEDULED); the reschedules below
--- turn it into RESCHEDULED, the same way a live reschedule would.
-INSERT INTO session (session_id, tutor_id, subject_id, scheduled_for, status)
-OVERRIDING SYSTEM VALUE VALUES
-    ( 1, 1, 2, '2025-02-03 16:00', 'COMPLETED'),
-    ( 2, 3, 3, '2025-02-04 15:00', 'COMPLETED'),
-    ( 3, 1, 2, '2025-02-04 16:00', 'COMPLETED'),
-    ( 4, 3, 3, '2025-02-04 17:00', 'COMPLETED'),
-    ( 5, 2, 2, '2025-02-05 15:00', 'COMPLETED'),
-    ( 6, 2, 3, '2025-02-05 16:00', 'COMPLETED'),
-    ( 7, 2, 4, '2025-02-05 17:00', 'COMPLETED'),
-    ( 8, 1, 3, '2025-02-06 16:00', 'COMPLETED'),
-    ( 9, 2, 4, '2025-02-06 17:00', 'COMPLETED'),
-    (10, 1, 2, '2025-02-07 16:00', 'COMPLETED'),
-    (11, 1, 1, '2025-02-07 17:00', 'COMPLETED'),
-    (12, 3, 3, '2025-02-10 15:00', 'COMPLETED'),
-    (13, 3, 4, '2025-02-11 15:00', 'COMPLETED'),
-    (14, 3, 3, '2025-02-11 16:00', 'COMPLETED'),
-    (15, 3, 4, '2025-02-11 17:00', 'CANCELLED'),
-    (16, 3, 4, '2025-02-12 15:00', 'COMPLETED'),
-    (17, 2, 2, '2025-02-12 16:00', 'COMPLETED'),
-    (18, 3, 2, '2025-02-12 17:00', 'COMPLETED'),
-    (19, 1, 4, '2025-02-14 15:00', 'COMPLETED'),
-    (20, 3, 2, '2025-02-17 16:00', 'COMPLETED'),
-    (21, 2, 3, '2025-02-18 17:00', 'COMPLETED'),
-    (22, 3, 3, '2025-02-19 15:00', 'COMPLETED'),
-    (23, 1, 4, '2025-02-19 17:00', 'NO_SHOW'),
-    (24, 1, 1, '2025-02-20 15:00', 'COMPLETED'),
-    (25, 2, 2, '2025-02-20 16:00', 'NO_SHOW'),
-    (26, 1, 3, '2025-02-21 16:00', 'COMPLETED'),
-    (27, 1, 2, '2025-02-24 15:00', 'COMPLETED'),
-    (28, 1, 3, '2025-02-24 17:00', 'COMPLETED'),
-    (29, 1, 3, '2025-02-25 16:00', 'COMPLETED'),
-    (30, 3, 1, '2025-02-26 16:00', 'COMPLETED'),
-    (31, 3, 1, '2025-02-27 15:00', 'COMPLETED'),
-    (32, 1, 4, '2025-02-27 17:00', 'COMPLETED'),
-    (33, 2, 3, '2025-02-04 14:00', 'NO_SHOW'),
-    (34, 2, 3, '2025-02-11 14:00', 'CANCELLED'),
-    (35, 2, 3, '2025-02-18 14:00', 'NO_SHOW'),
-    (36, 3, 2, '2025-02-12 18:00', 'SCHEDULED'),
-    (39, 1, 1, '2025-02-25 13:00', 'COMPLETED'),
-    (41, 2, 4, '2025-02-26 14:00', 'COMPLETED');
+-- A session that clashes with an earlier-booked one for the same tutor is
+-- held back for the manager to confirm (decision 14): session 40.
+CREATE TEMP TABLE held_back ON COMMIT DROP AS
+SELECT later.session_id, earlier.session_id AS clashes_with
+FROM staging_sessions later
+JOIN staging_sessions earlier
+  ON earlier.tutor = later.tutor
+ AND earlier.session_id < later.session_id
+ AND earlier.status IN ('SCHEDULED', 'COMPLETED', 'NO_SHOW')
+ AND later.status IN ('SCHEDULED', 'COMPLETED', 'NO_SHOW')
+ AND tsrange(earlier.scheduled_for,
+             earlier.scheduled_for + make_interval(mins => earlier.duration_min))
+  && tsrange(later.scheduled_for,
+             later.scheduled_for + make_interval(mins => later.duration_min));
 
--- Participants. Attendance is filled in from each session's status.
--- student: 1 Selorm, 2 Esi, 3 Kojo, 4 Abena, 5 Maimuna, 6 Adwoa, 7 Fiifi
-INSERT INTO session_participant (session_id, student_id) VALUES
-    ( 1, 1), ( 2, 2), ( 3, 3), ( 4, 1), ( 5, 1), ( 6, 4), ( 7, 5),
-    ( 8, 2), ( 9, 3), (10, 6), (11, 2), (12, 4), (13, 7), (14, 4),
-    (15, 1), (16, 1), (17, 6), (18, 7), (19, 2), (20, 5), (21, 1),
-    (22, 4), (23, 4), (24, 3), (25, 3), (26, 7), (27, 4), (28, 6),
-    (29, 3), (30, 5), (31, 3), (32, 4), (33, 1), (34, 1), (35, 1),
-    (36, 4), (39, 6), (41, 7);
+-- Every original booking. One that was later moved goes in as it was first
+-- booked (SCHEDULED); replaying the reschedule below turns it RESCHEDULED.
+INSERT INTO session (session_id, tutor_id, subject_id, scheduled_for, duration_min, status)
+OVERRIDING SYSTEM VALUE
+SELECT sl.session_id, t.tutor_id, sub.subject_id, sl.scheduled_for, sl.duration_min,
+       CASE WHEN sl.status = 'RESCHEDULED' THEN 'SCHEDULED' ELSE sl.status END
+FROM staging_links sl
+JOIN tutor t ON t.full_name = sl.tutor
+JOIN subject sub ON sub.name = sl.subject
+WHERE sl.supersedes_session_id IS NULL
+  AND sl.session_id NOT IN (SELECT session_id FROM held_back)
+ORDER BY sl.session_id;
 
--- Abena's Science reschedule chain (rows 36 -> 37 -> 38), replayed through
--- the reschedule rules: each step marks the previous booking RESCHEDULED
--- and carries Abena across. Session 38 then took place.
-INSERT INTO session (session_id, tutor_id, subject_id, scheduled_for, supersedes_session_id)
-OVERRIDING SYSTEM VALUE VALUES (37, 3, 2, '2025-02-13 18:00', 36);
+-- Attendance is filled in from each session's status.
+INSERT INTO session_participant (session_id, student_id)
+SELECT sl.session_id, s.student_id
+FROM staging_links sl
+JOIN student s ON s.full_name = sl.student_name
+JOIN session ON session.session_id = sl.session_id;
 
-INSERT INTO session (session_id, tutor_id, subject_id, scheduled_for, supersedes_session_id)
-OVERRIDING SYSTEM VALUE VALUES (38, 3, 2, '2025-02-19 18:00', 37);
+-- Replay each reschedule in order through the reschedule rules: the previous
+-- booking becomes RESCHEDULED and its student moves to the new one.
+DO $$
+DECLARE
+    v_row record;
+BEGIN
+    FOR v_row IN
+        SELECT sl.session_id, t.tutor_id, sub.subject_id, sl.scheduled_for,
+               sl.duration_min, sl.supersedes_session_id
+        FROM staging_links sl
+        JOIN tutor t ON t.full_name = sl.tutor
+        JOIN subject sub ON sub.name = sl.subject
+        WHERE sl.supersedes_session_id IS NOT NULL
+        ORDER BY sl.scheduled_for
+    LOOP
+        INSERT INTO session (session_id, tutor_id, subject_id, scheduled_for,
+                             duration_min, supersedes_session_id)
+        OVERRIDING SYSTEM VALUE
+        VALUES (v_row.session_id, v_row.tutor_id, v_row.subject_id, v_row.scheduled_for,
+                v_row.duration_min, v_row.supersedes_session_id);
+    END LOOP;
+END
+$$;
 
-UPDATE session SET status = 'COMPLETED' WHERE session_id = 38;
+-- A rebooked session that then took place (session 38) gets its final status.
+UPDATE session
+SET status = ss.status
+FROM staging_sessions ss
+WHERE ss.session_id = session.session_id
+  AND ss.status <> 'RESCHEDULED'
+  AND session.status <> ss.status;
 
--- Progress notes, as written by each session's tutor ---------------------------
--- Kept word for word, copy-paste included (finding 7). Session 40's note is
--- held back with its session.
-INSERT INTO session_note (session_id, author_tutor_id, content) VALUES
-    ( 2, 3, '{"text": "Fractions now solid; start decimals next week."}'),
-    ( 4, 3, '{"text": "Fractions now solid; start decimals next week."}'),
-    ( 5, 2, '{"text": "Struggled with essay structure."}'),
-    ( 6, 2, '{"text": "Struggled with essay structure."}'),
-    ( 7, 2, '{"text": "Struggled with essay structure."}'),
-    ( 8, 1, '{"text": "Struggled with essay structure."}'),
-    ( 9, 2, '{"text": "Needs more practice reading aloud."}'),
-    (12, 3, '{"text": "Needs more practice reading aloud."}'),
-    (13, 3, '{"text": "Needs more practice reading aloud."}'),
-    (14, 3, '{"text": "Struggled with essay structure."}'),
-    (16, 3, '{"text": "Excellent progress, ahead of the class."}'),
-    (17, 2, '{"text": "Fractions now solid; start decimals next week."}'),
-    (18, 3, '{"text": "Fractions now solid; start decimals next week."}'),
-    (19, 1, '{"text": "Struggled with essay structure."}'),
-    (20, 3, '{"text": "Needs more practice reading aloud."}'),
-    (24, 1, '{"text": "Excellent progress, ahead of the class."}'),
-    (27, 1, '{"text": "Excellent progress, ahead of the class."}'),
-    (28, 1, '{"text": "Struggled with essay structure."}'),
-    (29, 1, '{"text": "Needs more practice reading aloud."}'),
-    (32, 1, '{"text": "Excellent progress, ahead of the class."}');
+-- 7. Progress notes -----------------------------------------------------------
 
--- New rows continue after the imported ids.
-SELECT setval(pg_get_serial_sequence('staff', 'staff_id'), (SELECT max(staff_id) FROM staff));
-SELECT setval(pg_get_serial_sequence('tutor', 'tutor_id'), (SELECT max(tutor_id) FROM tutor));
-SELECT setval(pg_get_serial_sequence('subject', 'subject_id'), (SELECT max(subject_id) FROM subject));
-SELECT setval(pg_get_serial_sequence('guardian', 'guardian_id'), (SELECT max(guardian_id) FROM guardian));
-SELECT setval(pg_get_serial_sequence('student', 'student_id'), (SELECT max(student_id) FROM student));
-SELECT setval(pg_get_serial_sequence('session', 'session_id'), (SELECT max(session_id) FROM session));
+-- Kept word for word, copy-paste included (finding 7), as written by the
+-- session's tutor. A held-back session's note stays with it.
+INSERT INTO session_note (session_id, author_tutor_id, content)
+SELECT session.session_id, session.tutor_id, jsonb_build_object('text', ss.progress_notes)
+FROM staging_sessions ss
+JOIN session ON session.session_id = ss.session_id
+WHERE nullif(trim(ss.progress_notes), '') IS NOT NULL
+ORDER BY ss.session_id;
+
+-- 8. Finish -------------------------------------------------------------------
+
+-- New sessions continue after the highest imported id.
+SELECT setval(pg_get_serial_sequence('session', 'session_id'), max(session_id))
+FROM session \gset
+
+\echo 'Held back for the manager to confirm (MODEL.md decision 14):'
+SELECT ss.session_id, ss.student_name, ss.tutor, ss.scheduled_for, hb.clashes_with
+FROM held_back hb
+JOIN staging_sessions ss USING (session_id);
 
 COMMIT;
