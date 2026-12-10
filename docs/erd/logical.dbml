@@ -1,0 +1,130 @@
+// Bright Path Tutoring Centre - Logical ERD (DBML)
+// Paste into https://dbdiagram.io/d to view or edit; Export -> PNG.
+// Planned design (pre-schema draft); see MODEL.md for the rules and decisions.
+
+Project bright_path_tutoring {
+  database_type: 'PostgreSQL'
+  Note: '''
+  Planned rules (MODEL.md section 3):
+  1. A tutor can never have two active sessions that overlap in time
+     (CANCELLED / RESCHEDULED sessions free the slot).
+  2. Only a SCHEDULED session can be rescheduled (same tutor and subject).
+  3. A session's time/tutor/subject is never edited in place; rate rows are never updated.
+  4. Every change to session, session_participant and student_rate is audited,
+     and a change with no named staff member is refused.
+  '''
+}
+
+Table guardian {
+  guardian_id integer [pk]
+  full_name   varchar [not null]
+  phone       varchar [not null]
+  email       varchar [not null, unique, note: 'stored lowercase']
+  Note: 'The bill-payer; one guardian can have several students'
+}
+
+Table student {
+  student_id  integer [pk]
+  full_name   varchar [not null]
+  guardian_id integer [not null]
+}
+
+Table student_rate {
+  student_id     integer [not null]
+  effective_from date [not null]
+  rate_ghs       decimal [not null]
+  changed_by     integer [not null]
+  changed_at     timestamp [not null]
+
+  indexes {
+    (student_id, effective_from) [pk]
+  }
+  Note: 'Rate timeline, never edited. Rate on day D = latest effective_from <= D'
+}
+
+Table tutor {
+  tutor_id  integer [pk]
+  full_name varchar [not null]
+  active    boolean [not null]
+}
+
+Table subject {
+  subject_id integer [pk]
+  name       varchar [not null, unique]
+}
+
+Table tutor_subject {
+  tutor_id   integer [not null]
+  subject_id integer [not null]
+
+  indexes {
+    (tutor_id, subject_id) [pk]
+  }
+  Note: 'Planning list of what each tutor can be booked for (not enforced on history)'
+}
+
+Table session {
+  session_id            integer [pk]
+  tutor_id              integer [not null]
+  subject_id            integer [not null]
+  scheduled_for         timestamp [not null]
+  duration_min          integer [not null]
+  status                varchar [not null, note: 'SCHEDULED | COMPLETED | CANCELLED | NO_SHOW | RESCHEDULED']
+  supersedes_session_id integer [unique, note: 'Reschedule chain: the booking this one replaced']
+  created_by            integer [not null]
+  created_at            timestamp [not null]
+  Note: 'One row per tutor time slot. One-to-one and group sessions have the same shape.'
+}
+
+Table session_participant {
+  session_id integer [not null]
+  student_id integer [not null]
+  attendance varchar [not null, note: 'BOOKED | ATTENDED | NO_SHOW | CANCELLED | RESCHEDULED']
+
+  indexes {
+    (session_id, student_id) [pk]
+  }
+  Note: 'One row per student per session; attendance and billing are per student'
+}
+
+Table session_note {
+  note_id         integer [pk]
+  session_id      integer [not null]
+  author_tutor_id integer
+  content         json [not null]
+  created_at      timestamp [not null]
+}
+
+Table staff {
+  staff_id  integer [pk]
+  full_name varchar [not null]
+  role      varchar [not null]
+  active    boolean [not null]
+}
+
+Table audit_log {
+  audit_id   integer [pk]
+  entity     varchar [not null, note: 'table changed']
+  entity_id  integer [not null, note: 'row changed (no FK: can point at any table)']
+  action     varchar [not null]
+  old_values json
+  new_values json
+  changed_by integer [not null]
+  changed_at timestamp [not null]
+}
+
+// Relationships ( > many-to-one, - one-to-one ) with planned delete rules
+Ref: student.guardian_id             > guardian.guardian_id   [delete: restrict]
+Ref: student_rate.student_id         > student.student_id     [delete: cascade]
+Ref: student_rate.changed_by         > staff.staff_id         [delete: restrict]
+Ref: tutor_subject.tutor_id          > tutor.tutor_id         [delete: cascade]
+Ref: tutor_subject.subject_id        > subject.subject_id     [delete: cascade]
+Ref: session.tutor_id                > tutor.tutor_id         [delete: restrict]
+Ref: session.subject_id              > subject.subject_id     [delete: restrict]
+Ref: session.supersedes_session_id   - session.session_id     [delete: restrict]
+Ref: session.created_by              > staff.staff_id         [delete: restrict]
+Ref: session_participant.session_id  > session.session_id     [delete: cascade]
+Ref: session_participant.student_id  > student.student_id     [delete: restrict]
+Ref: session_note.session_id         > session.session_id     [delete: cascade]
+Ref: session_note.author_tutor_id    > tutor.tutor_id         [delete: set null]
+Ref: audit_log.changed_by            > staff.staff_id         [delete: restrict]

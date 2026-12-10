@@ -1,0 +1,13 @@
+erDiagram
+    GUARDIAN ||--o{ STUDENT : "pays for"
+    STUDENT }o--o{ SESSION : "attends"
+    TUTOR ||--o{ SESSION : "delivers"
+    SUBJECT ||--o{ SESSION : "is taught in"
+    TUTOR }o--o{ SUBJECT : "is listed to teach"
+    SESSION |o--o| SESSION : "replaces (reschedule)"
+    STUDENT ||--o{ STUDENT_RATE : "is charged at (over time)"
+    SESSION ||--o{ SESSION_NOTE : "is described by"
+    TUTOR ||--o{ SESSION_NOTE : "writes"
+    STAFF ||--o{ STUDENT_RATE : "sets"
+    STAFF ||--o{ SESSION : "books"
+    STAFF ||--o{ AUDIT_LOG : "is recorded in"

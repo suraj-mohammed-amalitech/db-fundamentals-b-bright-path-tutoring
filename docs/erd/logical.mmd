@@ -1,0 +1,96 @@
+erDiagram
+    guardian {
+        int guardian_id PK
+        varchar full_name
+        varchar phone
+        varchar email UK
+    }
+
+    student {
+        int student_id PK
+        int guardian_id FK
+        varchar full_name
+    }
+
+    student_rate {
+        int student_id PK, FK
+        date effective_from PK
+        numeric rate_ghs
+        int changed_by FK
+        timestamptz changed_at
+    }
+
+    tutor {
+        int tutor_id PK
+        varchar full_name
+        boolean active
+    }
+
+    subject {
+        int subject_id PK
+        varchar name UK
+    }
+
+    tutor_subject {
+        int tutor_id PK, FK
+        int subject_id PK, FK
+    }
+
+    session {
+        int session_id PK
+        int tutor_id FK
+        int subject_id FK
+        timestamp scheduled_for
+        int duration_min
+        varchar status
+        int supersedes_session_id FK, UK
+        int created_by FK
+        timestamptz created_at
+    }
+
+    session_participant {
+        int session_id PK, FK
+        int student_id PK, FK
+        varchar attendance
+    }
+
+    session_note {
+        int note_id PK
+        int session_id FK
+        int author_tutor_id FK
+        jsonb content
+        timestamptz created_at
+    }
+
+    staff {
+        int staff_id PK
+        varchar full_name
+        varchar role
+        boolean active
+    }
+
+    audit_log {
+        int audit_id PK
+        varchar entity
+        int entity_id
+        varchar action
+        jsonb old_values
+        jsonb new_values
+        int changed_by FK
+        timestamptz changed_at
+    }
+
+    guardian ||--o{ student : "guardian_id"
+    student ||--o{ student_rate : "student_id"
+    staff ||--o{ student_rate : "changed_by"
+    tutor ||--o{ tutor_subject : "tutor_id"
+    subject ||--o{ tutor_subject : "subject_id"
+    tutor ||--o{ session : "tutor_id"
+    subject ||--o{ session : "subject_id"
+    session |o--o| session : "supersedes_session_id"
+    staff ||--o{ session : "created_by"
+    session ||--|{ session_participant : "session_id"
+    student ||--o{ session_participant : "student_id"
+    session ||--o{ session_note : "session_id"
+    tutor |o--o{ session_note : "author_tutor_id"
+    staff ||--o{ audit_log : "changed_by"
