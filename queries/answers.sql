@@ -3,9 +3,10 @@
 --
 -- Run: psql -h localhost -p 5432 -U postgres -d bright_path -f queries/answers.sql
 --
--- The month, student and date are psql variables with these defaults. Pass
--- others to answer the same questions for another month or student:
+-- The month (Q1-Q3), the disputed session (Q4) and the student and date (Q5)
+-- are psql variables with these defaults. Pass others to ask again:
 --   psql ... -v month=2025-03-01 -v student='Abena Osei' -v on_date=2025-02-20 -f queries/answers.sql
+--   psql ... -v bill_student='Kojo Mensah' -v bill_subject=Maths -v bill_date=2025-02-20 -f queries/answers.sql
 
 \if :{?month}
 \else
@@ -18,6 +19,18 @@
 \if :{?on_date}
 \else
     \set on_date 2025-02-10
+\endif
+\if :{?bill_student}
+\else
+    \set bill_student 'Abena Osei'
+\endif
+\if :{?bill_subject}
+\else
+    \set bill_subject Science
+\endif
+\if :{?bill_date}
+\else
+    \set bill_date 2025-02-19
 \endif
 
 -- Q1. How many sessions did each tutor deliver last month? -------------------
@@ -76,21 +89,22 @@ HAVING count(*) >= 2
 ORDER BY missed_sessions DESC, student;
 
 -- Q4. A session's full history, for a disputed bill -------------------------
--- Note: finds the session that took place by student, subject and date, then
+-- Note: finds the session that took place by student, subject and date (default:
+-- Abena Osei, Science, 2025-02-19), then
 -- walks supersedes_session_id back through every booking it replaced; only
 -- the booking that took place is billed, at the rate on that day.
 \echo
-\echo 'Q4. Abena Osei''s Science session of 2025-02-19: every booking and the rate charged'
+\echo 'Q4. Every booking of the disputed session, and the rate charged:' :bill_student :bill_subject :bill_date
 WITH RECURSIVE chain AS (
     SELECT s.session_id, s.supersedes_session_id, p.student_id, 0 AS steps_back
     FROM session s
     JOIN session_participant p USING (session_id)
     JOIN student st USING (student_id)
     JOIN subject sub USING (subject_id)
-    WHERE st.full_name = 'Abena Osei'
-      AND sub.name = 'Science'
+    WHERE st.full_name = :'bill_student'
+      AND sub.name = :'bill_subject'
       AND s.status = 'COMPLETED'
-      AND s.scheduled_for::date = DATE '2025-02-19'
+      AND s.scheduled_for::date = :'bill_date'::date
     UNION ALL
     SELECT prev.session_id, prev.supersedes_session_id, chain.student_id, chain.steps_back + 1
     FROM session prev
@@ -126,10 +140,10 @@ WITH RECURSIVE chain AS (
     JOIN session_participant p USING (session_id)
     JOIN student st USING (student_id)
     JOIN subject sub USING (subject_id)
-    WHERE st.full_name = 'Abena Osei'
-      AND sub.name = 'Science'
+    WHERE st.full_name = :'bill_student'
+      AND sub.name = :'bill_subject'
       AND s.status = 'COMPLETED'
-      AND s.scheduled_for::date = DATE '2025-02-19'
+      AND s.scheduled_for::date = :'bill_date'::date
     UNION ALL
     SELECT prev.session_id, prev.supersedes_session_id
     FROM session prev
